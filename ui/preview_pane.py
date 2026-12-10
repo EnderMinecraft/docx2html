@@ -140,7 +140,7 @@ class HtmlPreviewPane(QWidget):
 {_BRIDGE_MARKER_END}"""
 
         if "</body>" in raw_html.lower():
-            return re.sub(r"</body>", bridge_script + "\n</body>", raw_html, count=1, flags=re.IGNORECASE)
+            return re.sub(r"</body>", lambda m: bridge_script + "\n" + m.group(0), raw_html, count=1, flags=re.IGNORECASE)
         return raw_html + "\n" + bridge_script
 
     def _handle_bridge_html(self, html_text: str) -> None:
