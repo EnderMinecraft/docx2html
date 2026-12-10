@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import html
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -10,6 +10,7 @@ from lxml import etree
 from .css_renderer import CssRenderer, TableCellData, TableData, TableRowData
 from .math_omml import omml_node_to_mathml
 from .media_handler import MediaAsset, MediaHandler
+from .kntt_renderer import KnttStealthRenderer, StealthOptions
 from .nocss_renderer import NoCssRenderer
 from .ooxml_reader import DocxPackage, NS, qn, read_docx
 from .style_resolver import BorderSpec, ParagraphStyle, StyleResolver, emu_to_px, twips_to_pt
@@ -18,6 +19,8 @@ from .style_resolver import BorderSpec, ParagraphStyle, StyleResolver, emu_to_px
 @dataclass
 class ConversionOptions:
     force_no_css: bool = False
+    stealth_kntt: bool = False
+    stealth_options: StealthOptions = field(default_factory=StealthOptions)
     image_mode: str = "base64"  # "base64" | "assets"
     include_headers_footers: bool = True
     title: Optional[str] = None
@@ -31,7 +34,7 @@ class ConversionResult:
     stats: Dict[str, int] = field(default_factory=dict)
 
 
-RendererType = Union[CssRenderer, NoCssRenderer]
+RendererType = Union[CssRenderer, NoCssRenderer, KnttStealthRenderer]
 
 
 class _DocumentConverter:
@@ -40,16 +43,43 @@ class _DocumentConverter:
         self.options = options
         self.styles = StyleResolver(pkg)
         self.media = MediaHandler(mode=options.image_mode)
-        self.renderer: RendererType = NoCssRenderer() if options.force_no_css else CssRenderer()
+        if options.stealth_kntt:
+            self.renderer = KnttStealthRenderer(force_no_css=options.force_no_css, stealth_options=options.stealth_options)
+        elif options.force_no_css:
+            self.renderer = NoCssRenderer()
+        else:
+            self.renderer = CssRenderer()
         self.warnings: List[str] = []
         self.stats: Dict[str, int] = {"paragraphs": 0, "tables": 0, "images": 0, "equations": 0}
         self._used_footnotes: List[str] = []
         self._used_endnotes: List[str] = []
 
+    def _detect_dominant_font(self, body: etree._Element) -> Optional[str]:
+        counts: Dict[str, int] = {}
+        for p_el in body.findall(".//" + qn("w", "p")):
+            p_style = self.styles.resolve_paragraph(p_el)
+            for r_el in p_el.findall(".//" + qn("w", "r")):
+                r_style = self.styles.resolve_run(r_el, p_style)
+                if r_style.is_monospace:
+                    continue
+                txt = "".join(t.text or "" for t in r_el.findall(qn("w", "t")))
+                if not txt.strip():
+                    continue
+                ff = r_style.font_family or self.styles.doc_run_default.font_family
+                if ff:
+                    counts[ff] = counts.get(ff, 0) + len(txt)
+        if not counts:
+            return self.styles.doc_run_default.font_family
+        return max(counts.items(), key=lambda kv: kv[1])[0]
+
     def convert(self) -> ConversionResult:
         body = self.pkg.document_xml.find(qn("w", "body"))
         if body is None:
             raise ValueError("Document has no <w:body> element")
+
+        dominant_font = self._detect_dominant_font(body)
+        if dominant_font:
+            self.styles.doc_run_default.font_family = dominant_font
 
         page_geom = self.styles.get_page_geometry()
         title = self.options.title or self.pkg.path.stem
@@ -71,6 +101,9 @@ class _DocumentConverter:
             footer_html=footer_html,
             footnotes_html=footnotes_html,
             endnotes_html=endnotes_html,
+            doc_font_family=dominant_font,
+            doc_font_size_pt=self.styles.doc_run_default.font_size_pt,
+            doc_color=self.styles.doc_run_default.color,
         )
 
         all_warnings = self.warnings + self.media.warnings
@@ -152,9 +185,12 @@ class _DocumentConverter:
             if local in ("p", "tbl"):
                 yield child
             elif local == "sdt":
-                sdt_content = child.find(qn("w", "sdtContent"))
-                if sdt_content is not None:
-                    yield from self._iter_block_elements(sdt_content)
+                if self._is_sdt_form_control(child):
+                    yield child
+                else:
+                    sdt_content = child.find(qn("w", "sdtContent"))
+                    if sdt_content is not None:
+                        yield from self._iter_block_elements(sdt_content)
             elif local == "oMathPara":
                 yield child
 
@@ -187,6 +223,14 @@ class _DocumentConverter:
                 out.append(f"<p>{omml_node_to_mathml(el)}</p>")
                 continue
 
+            if local == "sdt":
+                ctrl_html = self._extract_sdt_control(el)
+                if ctrl_html is not None:
+                    flush_code()
+                    close_lists_to(-1)
+                    out.append(f"<p>{ctrl_html}</p>")
+                continue
+
             if local == "tbl":
                 flush_code()
                 close_lists_to(-1)
@@ -196,6 +240,15 @@ class _DocumentConverter:
             # Paragraph
             self.stats["paragraphs"] += 1
             p_style = self.styles.resolve_paragraph(el)
+            if self.options.stealth_kntt and ((not self.options.force_no_css) or self.options.stealth_options.use_p_style_color):
+                run_colors = []
+                for r_el in el.findall(".//" + qn("w", "r")):
+                    txt = "".join(t.text or "" for t in r_el.findall(qn("w", "t")))
+                    if txt.strip():
+                        rs = self.styles.resolve_run(r_el, p_style)
+                        run_colors.append(rs.color or self.styles.doc_run_default.color)
+                if run_colors and len(set(run_colors)) == 1 and run_colors[0]:
+                    p_style.run_defaults.color = run_colors[0]
             inner_html, is_empty, has_page_break = self._convert_paragraph_runs(el, p_style, part_path)
 
             # Check if it's a horizontal divider paragraph (empty + bottom border)
@@ -279,22 +332,193 @@ class _DocumentConverter:
         close_lists_to(-1)
         return "\n".join(out)
 
+    def _render_run_tokens(self, tokens: List[Tuple[str, object]], p_style: ParagraphStyle) -> str:
+        eff_default = (
+            self.styles.doc_run_default.merge(p_style.run_defaults)
+            if (self.options.stealth_kntt and ((not self.options.force_no_css) or self.options.stealth_options.use_p_style_color))
+            else self.styles.doc_run_default
+        )
+
+        # Coalesce adjacent text tokens with identical RunStyle (and absorb bridging whitespace)
+        merged: List[Tuple[str, object]] = []
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok[0] == "raw":
+                merged.append(tok)
+                i += 1
+                continue
+
+            _, text_val, r_style = tok  # type: ignore[misc]
+            buf = [text_val]
+            j = i + 1
+            while j < len(tokens) and tokens[j][0] == "text":
+                _, next_txt, next_style = tokens[j]  # type: ignore[misc]
+                if next_style == r_style:
+                    buf.append(next_txt)
+                    j += 1
+                elif (
+                    isinstance(next_txt, str)
+                    and next_txt.strip() == ""
+                    and not getattr(next_style, "background", None)
+                    and not getattr(next_style, "underline", None)
+                    and not getattr(next_style, "strike", None)
+                    and j + 1 < len(tokens)
+                    and tokens[j + 1][0] == "text"
+                    and tokens[j + 1][2] == r_style
+                ):
+                    buf.append(next_txt)
+                    buf.append(tokens[j + 1][1])
+                    j += 2
+                else:
+                    break
+            merged.append(("text", "".join(buf), r_style))  # type: ignore[arg-type]
+            i = j
+
+        out: List[str] = []
+        for tok in merged:
+            if tok[0] == "raw":
+                out.append(tok[1])  # type: ignore[arg-type]
+            else:
+                _, text_val, r_style = tok  # type: ignore[misc]
+                out.append(self.renderer.render_run(text_val, r_style, eff_default))  # type: ignore[arg-type]
+        return "".join(out)
+
+
+    def _is_sdt_form_control(self, sdt_elem: etree._Element) -> bool:
+        sdtPr = sdt_elem.find(qn("w", "sdtPr"))
+        if sdtPr is None:
+            return False
+        return (
+            sdtPr.find(qn("w14", "checkbox")) is not None
+            or sdtPr.find(qn("w", "dropDownList")) is not None
+            or sdtPr.find(qn("w", "comboBox")) is not None
+            or sdtPr.find(qn("w", "text")) is not None
+        )
+
+    def _extract_sdt_control(self, sdt_elem: etree._Element) -> Optional[str]:
+        sdtPr = sdt_elem.find(qn("w", "sdtPr"))
+        if sdtPr is None:
+            return None
+        sdtContent = sdt_elem.find(qn("w", "sdtContent"))
+        content_text = (
+            "".join(t.text or "" for t in sdtContent.findall(".//" + qn("w", "t")))
+            if sdtContent is not None
+            else ""
+        )
+        is_placeholder = sdtPr.find(qn("w", "showingPlcHdr")) is not None
+
+        cb = sdtPr.find(qn("w14", "checkbox"))
+        if cb is not None:
+            chk_el = cb.find(qn("w14", "checked"))
+            val = chk_el.get(qn("w14", "val"), "1") if chk_el is not None else "0"
+            checked = val.lower() in ("1", "true", "on")
+            return self.renderer.render_checkbox(checked)
+
+        dd = sdtPr.find(qn("w", "dropDownList"))
+        if dd is None:
+            dd = sdtPr.find(qn("w", "comboBox"))
+        if dd is not None:
+            selected_text = "" if is_placeholder else content_text.strip()
+            opts: List[Tuple[str, str, bool]] = []
+            for it in dd.findall(qn("w", "listItem")):
+                disp = it.get(qn("w", "displayText")) or it.get(qn("w", "value")) or ""
+                val = it.get(qn("w", "value")) or disp
+                is_sel = bool(selected_text and (selected_text == disp or selected_text == val))
+                opts.append((val, disp, is_sel))
+            if not opts and selected_text:
+                opts.append((selected_text, selected_text, True))
+            return self.renderer.render_select(opts)
+
+        if sdtPr.find(qn("w", "text")) is not None:
+            val = "" if is_placeholder else content_text
+            ph = content_text if is_placeholder else ""
+            return self.renderer.render_text_input(val, ph)
+
+        return None
+
+    def _render_legacy_ffdata(self, ff_data: etree._Element, result_text: str) -> Optional[str]:
+        cb = ff_data.find(qn("w", "checkBox"))
+        if cb is not None:
+            chk = cb.find(qn("w", "checked"))
+            if chk is None:
+                chk = cb.find(qn("w", "default"))
+            val = chk.get(qn("w", "val"), "1") if chk is not None else "0"
+            checked = val.lower() in ("1", "true", "on")
+            return self.renderer.render_checkbox(checked)
+
+        dd = ff_data.find(qn("w", "ddList"))
+        if dd is not None:
+            res_el = dd.find(qn("w", "result"))
+            if res_el is None:
+                res_el = dd.find(qn("w", "default"))
+            sel_idx: Optional[int] = None
+            if res_el is not None and res_el.get(qn("w", "val")) is not None:
+                try:
+                    sel_idx = int(res_el.get(qn("w", "val")))  # type: ignore[arg-type]
+                except ValueError:
+                    sel_idx = None
+            opts: List[Tuple[str, str, bool]] = []
+            for idx, entry in enumerate(dd.findall(qn("w", "listEntry"))):
+                val = entry.get(qn("w", "val"), "")
+                opts.append((val, val, sel_idx == idx))
+            return self.renderer.render_select(opts)
+
+        ti = ff_data.find(qn("w", "textInput"))
+        if ti is not None:
+            def_el = ti.find(qn("w", "default"))
+            val = result_text.strip() if result_text.strip() else (def_el.get(qn("w", "val"), "") if def_el is not None else "")
+            return self.renderer.render_text_input(val)
+
+        return None
+
     def _convert_paragraph_runs(
         self, p_elem: etree._Element, p_style: ParagraphStyle, part_path: str
     ) -> Tuple[str, bool, bool]:
-        parts: List[str] = []
+        tokens: List[Tuple[str, object]] = []
         has_page_break = False
+        active_ff: Optional[etree._Element] = None
+        in_ff_result = False
+        ff_result_parts: List[str] = []
 
         for child in p_elem:
             local = etree.QName(child).localname
             if local == "r":
-                r_html, pb = self._convert_run(child, p_style, part_path)
-                parts.append(r_html)
+                fld_char = child.find(qn("w", "fldChar"))
+                if fld_char is not None:
+                    ftype = fld_char.get(qn("w", "fldCharType"))
+                    if ftype == "begin":
+                        ff = fld_char.find(qn("w", "ffData"))
+                        if ff is not None:
+                            active_ff = ff
+                            in_ff_result = False
+                            ff_result_parts = []
+                            continue
+                    elif ftype == "separate" and active_ff is not None:
+                        in_ff_result = True
+                        continue
+                    elif ftype == "end" and active_ff is not None:
+                        ctrl_html = self._render_legacy_ffdata(active_ff, "".join(ff_result_parts))
+                        if ctrl_html is not None:
+                            tokens.append(("raw", ctrl_html))
+                        active_ff = None
+                        in_ff_result = False
+                        ff_result_parts = []
+                        continue
+
+                if active_ff is not None:
+                    if in_ff_result:
+                        ff_result_parts.extend(t.text or "" for t in child.findall(qn("w", "t")))
+                    continue
+
+                r_toks, pb = self._convert_run_tokens(child, p_style, part_path)
+                tokens.extend(r_toks)
                 if pb:
                     has_page_break = True
             elif local == "hyperlink":
                 rid = child.get(qn("r", "id"))
                 anchor = child.get(qn("w", "anchor"))
+                tooltip = child.get(qn("w", "tooltip"))
                 href = ""
                 if rid:
                     rel = self.pkg.get_rel(part_path, rid)
@@ -303,76 +527,85 @@ class _DocumentConverter:
                 elif anchor:
                     href = f"#{anchor}"
 
-                link_inner: List[str] = []
+                link_toks: List[Tuple[str, object]] = []
                 for sub in child:
                     if etree.QName(sub).localname == "r":
-                        rh, pb = self._convert_run(sub, p_style, part_path)
-                        link_inner.append(rh)
+                        rt, pb = self._convert_run_tokens(sub, p_style, part_path)
+                        link_toks.extend(rt)
                         if pb:
                             has_page_break = True
-                inner_str = "".join(link_inner)
+                if self.options.stealth_kntt and self.options.stealth_options.strip_link_color:
+                    link_toks = [
+                        (tok[0], tok[1], replace(tok[2], color=None)) if tok[0] == "text" else tok  # type: ignore[arg-type]
+                        for tok in link_toks
+                    ]
+                inner_str = self._render_run_tokens(link_toks, p_style)
                 if href:
-                    parts.append(self.renderer.render_hyperlink(href, inner_str))
+                    tokens.append(("raw", self.renderer.render_hyperlink(href, inner_str, title=tooltip)))
                 else:
-                    parts.append(inner_str)
+                    tokens.append(("raw", inner_str))
             elif local in ("oMath", "oMathPara"):
                 self.stats["equations"] += 1
-                parts.append(omml_node_to_mathml(child))
+                tokens.append(("raw", omml_node_to_mathml(child)))
             elif local == "sdt":
-                sdt_content = child.find(qn("w", "sdtContent"))
-                if sdt_content is not None:
-                    for sub in sdt_content:
-                        if etree.QName(sub).localname == "r":
-                            rh, pb = self._convert_run(sub, p_style, part_path)
-                            parts.append(rh)
-                            if pb:
-                                has_page_break = True
+                ctrl_html = self._extract_sdt_control(child)
+                if ctrl_html is not None:
+                    tokens.append(("raw", ctrl_html))
+                else:
+                    sdt_content = child.find(qn("w", "sdtContent"))
+                    if sdt_content is not None:
+                        for sub in sdt_content:
+                            if etree.QName(sub).localname == "r":
+                                rt, pb = self._convert_run_tokens(sub, p_style, part_path)
+                                tokens.extend(rt)
+                                if pb:
+                                    has_page_break = True
 
-        joined = "".join(parts)
+        joined = self._render_run_tokens(tokens, p_style)
         is_empty = len(joined.strip()) == 0
         return joined, is_empty, has_page_break
 
-    def _convert_run(self, r_elem: etree._Element, p_style: ParagraphStyle, part_path: str) -> Tuple[str, bool]:
+    def _convert_run_tokens(
+        self, r_elem: etree._Element, p_style: ParagraphStyle, part_path: str
+    ) -> Tuple[List[Tuple[str, object]], bool]:
         r_style = self.styles.resolve_run(r_elem, p_style)
-        out: List[str] = []
+        toks: List[Tuple[str, object]] = []
         has_page_break = False
 
         for child in r_elem:
             local = etree.QName(child).localname
             if local == "t":
                 if child.text:
-                    escaped = html.escape(child.text)
-                    out.append(self.renderer.render_run(escaped, r_style, self.styles.doc_run_default))
+                    toks.append(("text", html.escape(child.text), r_style))  # type: ignore[arg-type]
             elif local == "tab":
-                out.append("&emsp;")
+                toks.append(("raw", " " if self.options.stealth_kntt else "&emsp;"))
             elif local == "br":
                 btype = child.get(qn("w", "type"), "textWrapping")
                 if btype == "page":
                     has_page_break = True
                 else:
-                    out.append("<br>")
+                    toks.append(("raw", "<br>"))
             elif local == "cr":
-                out.append("<br>")
+                toks.append(("raw", "<br>"))
             elif local == "drawing":
-                out.append(self._convert_drawing(child, p_style, part_path))
+                toks.append(("raw", self._convert_drawing(child, p_style, part_path)))
             elif local == "pict":
-                out.append(self._convert_pict(child, p_style, part_path))
+                toks.append(("raw", self._convert_pict(child, p_style, part_path)))
             elif local == "footnoteReference":
                 nid = child.get(qn("w", "id"))
                 if nid and nid not in ("-1", "0"):
                     if nid not in self._used_footnotes:
                         self._used_footnotes.append(nid)
                     idx = self._used_footnotes.index(nid) + 1
-                    out.append(f'<sup><a href="#footnote-{nid}">[{idx}]</a></sup>')
+                    toks.append(("raw", f'<sup><a href="#footnote-{nid}">[{idx}]</a></sup>'))
             elif local == "endnoteReference":
                 nid = child.get(qn("w", "id"))
                 if nid and nid not in ("-1", "0"):
                     if nid not in self._used_endnotes:
                         self._used_endnotes.append(nid)
                     idx = self._used_endnotes.index(nid) + 1
-                    out.append(f'<sup><a href="#endnote-{nid}">[e{idx}]</a></sup>')
+                    toks.append(("raw", f'<sup><a href="#endnote-{nid}">[e{idx}]</a></sup>'))
             elif local == "AlternateContent":
-                # Prefer Choice or Fallback for textboxes / drawings
                 choice = child.find(qn("mc", "Choice"))
                 fallback = child.find(qn("mc", "Fallback"))
                 branch = choice if choice is not None else fallback
@@ -380,11 +613,11 @@ class _DocumentConverter:
                     for sub in branch:
                         slocal = etree.QName(sub).localname
                         if slocal == "drawing":
-                            out.append(self._convert_drawing(sub, p_style, part_path))
+                            toks.append(("raw", self._convert_drawing(sub, p_style, part_path)))
                         elif slocal == "pict":
-                            out.append(self._convert_pict(sub, p_style, part_path))
+                            toks.append(("raw", self._convert_pict(sub, p_style, part_path)))
 
-        return "".join(out), has_page_break
+        return toks, has_page_break
 
     def _convert_drawing(self, drawing: etree._Element, p_style: ParagraphStyle, part_path: str) -> str:
         # Check for text box inside drawing
@@ -488,14 +721,39 @@ class _DocumentConverter:
                     default_cell_pad = pad
 
         # Parse rows and resolve vMerge / gridSpan
+        grid_cols_pt: List[float] = []
+        tbl_grid = tbl_elem.find(qn("w", "tblGrid"))
+        if tbl_grid is not None:
+            for gc in tbl_grid.findall(qn("w", "gridCol")):
+                gpt = twips_to_pt(gc.get(qn("w", "w")))
+                if gpt:
+                    grid_cols_pt.append(gpt)
+        geom = self.styles.get_page_geometry()
+        printable_pt = max(100.0, geom.width_pt - geom.margin_left_pt - geom.margin_right_pt)
+        printable_h_pt = max(100.0, geom.height_pt - geom.margin_top_pt - geom.margin_bottom_pt)
+
+        total_grid_pt = sum(grid_cols_pt) if grid_cols_pt else 0.0
+        if width_pct is None and width_pt is None and total_grid_pt > 0:
+            if total_grid_pt >= printable_pt * 0.8:
+                width_pct = 100.0
+            else:
+                width_pt = total_grid_pt
+
         raw_rows = tbl_elem.findall(qn("w", "tr"))
         grid_rows: List[List[Optional[TableCellData]]] = []
         row_headers: List[bool] = []
+        row_heights: List[Optional[float]] = []
 
         for tr in raw_rows:
             trPr = tr.find(qn("w", "trPr"))
             is_hdr = trPr is not None and trPr.find(qn("w", "tblHeader")) is not None
             row_headers.append(is_hdr)
+            r_h_pt: Optional[float] = None
+            if trPr is not None:
+                tr_h = trPr.find(qn("w", "trHeight"))
+                if tr_h is not None:
+                    r_h_pt = twips_to_pt(tr_h.get(qn("w", "val")))
+            row_heights.append(r_h_pt)
             row_cells: List[Optional[TableCellData]] = []
 
             for tc in tr.findall(qn("w", "tc")):
@@ -560,12 +818,19 @@ class _DocumentConverter:
                         row_cells.append(None)
                 else:
                     blocks_html = self._convert_block_container(tc, part_path)
+                    col_start_idx = len(row_cells)
+                    cell_w_pct: Optional[float] = None
+                    if grid_cols_pt and total_grid_pt > 0 and col_start_idx < len(grid_cols_pt):
+                        span_pt = sum(grid_cols_pt[col_start_idx : col_start_idx + colspan])
+                        if span_pt > 0:
+                            cell_w_pct = round(span_pt / total_grid_pt * 100.0, 1)
                     cell_data = TableCellData(
                         blocks_html=blocks_html,
                         colspan=colspan,
                         rowspan=1,
                         is_header=is_hdr,
                         width_pt=cell_w_pt,
+                        width_pct=cell_w_pct,
                         background=cell_bg,
                         valign=cell_valign,
                         borders=cell_borders,
@@ -578,15 +843,27 @@ class _DocumentConverter:
             grid_rows.append(row_cells)
 
         table_rows = [
-            TableRowData(cells=[c for c in r if c is not None], is_header=row_headers[i])
+            TableRowData(
+                cells=[c for c in r if c is not None],
+                is_header=row_headers[i],
+                height_pt=row_heights[i],
+            )
             for i, r in enumerate(grid_rows)
         ]
+        total_height_pt = (
+            sum(h for h in row_heights if h is not None)
+            if any(h is not None for h in row_heights)
+            else None
+        )
         outer_borders = {k: v for k, v in tbl_borders.items() if k in ("top", "bottom", "left", "right")}
         return self.renderer.render_table(
             TableData(
                 rows=table_rows,
                 width_pt=width_pt,
                 width_pct=width_pct,
+                height_pt=total_height_pt,
+                printable_width_pt=printable_pt,
+                printable_height_pt=printable_h_pt,
                 alignment=alignment,
                 borders=outer_borders,
             )

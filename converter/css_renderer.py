@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import html
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from .style_resolver import BorderSpec, PageGeometry, ParagraphStyle, RunStyle
 
@@ -14,6 +14,7 @@ class TableCellData:
     rowspan: int = 1
     is_header: bool = False
     width_pt: Optional[float] = None
+    width_pct: Optional[float] = None
     background: Optional[str] = None
     valign: Optional[str] = None  # top, middle, bottom
     borders: Dict[str, BorderSpec] = field(default_factory=dict)
@@ -24,6 +25,7 @@ class TableCellData:
 class TableRowData:
     cells: List[TableCellData]
     is_header: bool = False
+    height_pt: Optional[float] = None
 
 
 @dataclass
@@ -31,6 +33,9 @@ class TableData:
     rows: List[TableRowData]
     width_pt: Optional[float] = None
     width_pct: Optional[float] = None
+    height_pt: Optional[float] = None
+    printable_width_pt: Optional[float] = None
+    printable_height_pt: Optional[float] = None
     alignment: Optional[str] = None
     borders: Dict[str, BorderSpec] = field(default_factory=dict)
 
@@ -49,6 +54,11 @@ def _border_css(borders: Dict[str, BorderSpec]) -> List[str]:
     return out
 
 
+def _indent_block(block: str, spaces: int = 2) -> str:
+    pad = " " * spaces
+    return "\n".join(pad + line if line else line for line in block.splitlines())
+
+
 class CssRenderer:
     def render_document(
         self,
@@ -59,6 +69,9 @@ class CssRenderer:
         footer_html: str,
         footnotes_html: str,
         endnotes_html: str,
+        doc_font_family: Optional[str] = None,
+        doc_font_size_pt: Optional[float] = None,
+        doc_color: Optional[str] = None,
     ) -> str:
         col_css = ""
         if page_geom.columns > 1:
@@ -67,12 +80,20 @@ class CssRenderer:
                 f"  column-gap: {page_geom.col_space_pt:.1f}pt;\n"
             )
 
+        primary_font = f"'{doc_font_family}', " if doc_font_family else ""
+        font_stack = f'{primary_font}Calibri, "Segoe UI", Arial, sans-serif'
+        if doc_font_family and doc_font_family.lower() == "calibri":
+            font_stack = 'Calibri, "Segoe UI", Arial, sans-serif'
+        base_size = f"{doc_font_size_pt:.1f}pt" if doc_font_size_pt else "11.0pt"
+        base_color = doc_color or "#111827"
+
         base_css = f"""body {{
   margin: 0;
   padding: 24px 16px;
   background: #e9ecef;
-  font-family: Calibri, "Segoe UI", Arial, sans-serif;
-  color: #111827;
+  font-family: {font_stack};
+  font-size: {base_size};
+  color: {base_color};
   -webkit-font-smoothing: antialiased;
 }}
 .docx-page {{
@@ -174,29 +195,29 @@ pre {{
 
         parts: List[str] = []
         if header_html:
-            parts.append(f'<header class="docx-header">{header_html}</header>')
-        parts.append(f'<main class="docx-body">{body_html}</main>')
+            parts.append(f'  <header class="docx-header">\n{_indent_block(header_html, 4)}\n  </header>')
+        parts.append(f'  <main class="docx-body">\n{_indent_block(body_html, 4)}\n  </main>')
         if footnotes_html:
-            parts.append(f'<section class="docx-notes">{footnotes_html}</section>')
+            parts.append(f'  <section class="docx-notes">\n{_indent_block(footnotes_html, 4)}\n  </section>')
         if endnotes_html:
-            parts.append(f'<section class="docx-notes">{endnotes_html}</section>')
+            parts.append(f'  <section class="docx-notes">\n{_indent_block(endnotes_html, 4)}\n  </section>')
         if footer_html:
-            parts.append(f'<footer class="docx-footer">{footer_html}</footer>')
+            parts.append(f'  <footer class="docx-footer">\n{_indent_block(footer_html, 4)}\n  </footer>')
 
         inner = "\n".join(parts)
         return (
             "<!DOCTYPE html>\n"
             '<html lang="en">\n'
             "<head>\n"
-            '<meta charset="utf-8">\n'
-            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-            f"<title>{html.escape(title)}</title>\n"
-            f"<style>\n{base_css}\n</style>\n"
+            '  <meta charset="utf-8">\n'
+            '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            f"  <title>{html.escape(title)}</title>\n"
+            f"  <style>\n{_indent_block(base_css, 4)}\n  </style>\n"
             "</head>\n"
             "<body>\n"
-            '<div class="docx-page">\n'
-            f"{inner}\n"
-            "</div>\n"
+            '  <div class="docx-page">\n'
+            f"{_indent_block(inner, 2)}\n"
+            "  </div>\n"
             "</body>\n"
             "</html>\n"
         )
@@ -279,7 +300,7 @@ pre {{
             styles.append(f"margin-bottom: {p_style.space_after_pt:.2f}pt")
         if p_style.line_height:
             styles.append(f"line-height: {p_style.line_height}")
-        return f"<li{_css_attrs(styles)}>{inner_html}</li>"
+        return f"  <li{_css_attrs(styles)}>{inner_html}</li>"
 
     def render_run(self, text_html: str, r_style: RunStyle, default_run: RunStyle) -> str:
         if not text_html:
@@ -320,8 +341,9 @@ pre {{
             out = f"<sub>{out}</sub>"
         return out
 
-    def render_hyperlink(self, href: str, inner_html: str) -> str:
-        return f'<a href="{html.escape(href, quote=True)}" style="color: #0563c1; text-decoration: underline">{inner_html}</a>'
+    def render_hyperlink(self, href: str, inner_html: str, title: Optional[str] = None) -> str:
+        cap = f"<caption>{html.escape(title)}</caption>" if title else ""
+        return f'<a href="{html.escape(href, quote=True)}" style="color: #0563c1; text-decoration: underline">{inner_html}{cap}</a>'
 
     def render_image(
         self,
@@ -343,7 +365,34 @@ pre {{
         return f'<img src="{html.escape(src, quote=True)}" alt="{html.escape(alt, quote=True)}"{_css_attrs(styles)}>'
 
     def render_textbox(self, inner_blocks_html: str) -> str:
-        return f'<div class="docx-textbox">{inner_blocks_html}</div>'
+        return f'<div class="docx-textbox">\n{_indent_block(inner_blocks_html, 2)}\n</div>'
+
+    def render_checkbox(self, checked: bool) -> str:
+        chk = " checked" if checked else ""
+        return f'<input type="checkbox"{chk} style="vertical-align: middle; margin-right: 4pt">'
+
+    def render_text_input(self, value: str, placeholder: str = "") -> str:
+        attrs = ['type="text"']
+        if value:
+            attrs.append(f'value="{html.escape(value, quote=True)}"')
+        if placeholder:
+            attrs.append(f'placeholder="{html.escape(placeholder, quote=True)}"')
+        attrs.append('style="padding: 2pt 4pt; border: 0.75pt solid #9ca3af; border-radius: 2pt; font-family: inherit; font-size: inherit"')
+        return f"<input {' '.join(attrs)}>"
+
+    def render_select(self, options: List[Tuple[str, str, bool]]) -> str:
+        opts_html: List[str] = []
+        for val, disp, sel in options:
+            sel_attr = " selected" if sel else ""
+            if val != disp:
+                opts_html.append(f'<option value="{html.escape(val, quote=True)}"{sel_attr}>{html.escape(disp)}</option>')
+            else:
+                opts_html.append(f"<option{sel_attr}>{html.escape(disp)}</option>")
+        return (
+            '<select style="padding: 2pt 4pt; border: 0.75pt solid #9ca3af; border-radius: 2pt; font-family: inherit; font-size: inherit">'
+            + "".join(opts_html)
+            + "</select>"
+        )
 
     def render_table(self, table: TableData) -> str:
         tbl_styles: List[str] = []
@@ -385,6 +434,13 @@ pre {{
                         f"padding: {p.get('top', 4):.1f}pt {p.get('right', 6):.1f}pt "
                         f"{p.get('bottom', 4):.1f}pt {p.get('left', 6):.1f}pt"
                     )
-                cells_html.append(f"<{tag}{attrs}{_css_attrs(c_styles)}>{cell.blocks_html}</{tag}>")
-            rows_html.append(f"<tr>{''.join(cells_html)}</tr>")
-        return f"<table{_css_attrs(tbl_styles)}>{''.join(rows_html)}</table>"
+                if "\n" in cell.blocks_html:
+                    cells_html.append(
+                        f"    <{tag}{attrs}{_css_attrs(c_styles)}>\n"
+                        f"{_indent_block(cell.blocks_html, 6)}\n"
+                        f"    </{tag}>"
+                    )
+                else:
+                    cells_html.append(f"    <{tag}{attrs}{_css_attrs(c_styles)}>{cell.blocks_html}</{tag}>")
+            rows_html.append("  <tr>\n" + "\n".join(cells_html) + "\n  </tr>")
+        return f"<table{_css_attrs(tbl_styles)}>\n" + "\n".join(rows_html) + "\n</table>"

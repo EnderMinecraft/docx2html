@@ -22,10 +22,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from converter import ConversionOptions, ConversionResult, convert_docx_to_html
+from converter import ConversionOptions, ConversionResult, StealthOptions, convert_docx_to_html
 from converter.media_handler import MediaHandler
 from ui.html_editor import HtmlCodeEditor
 from ui.preview_pane import HtmlPreviewPane
+from ui.stealth_dialog import StealthOptionsDialog
 
 
 class MainWindow(QMainWindow):
@@ -37,6 +38,7 @@ class MainWindow(QMainWindow):
 
         self._current_docx: Optional[Path] = None
         self._last_result: Optional[ConversionResult] = None
+        self._stealth_options = StealthOptions()
         self._temp_preview_dir = Path(tempfile.mkdtemp(prefix="docx2html_preview_"))
         self._syncing_from_editor = False
         self._syncing_from_preview = False
@@ -142,6 +144,15 @@ class MainWindow(QMainWindow):
         self.act_no_css.toggled.connect(self._on_no_css_menu_toggled)
         opt_menu.addAction(self.act_no_css)
 
+        self.act_stealth_kntt = QAction("Stealth Mode", self, checkable=True)
+        self.act_stealth_kntt.setChecked(False)
+        self.act_stealth_kntt.toggled.connect(self._on_stealth_menu_toggled)
+        opt_menu.addAction(self.act_stealth_kntt)
+
+        act_stealth_opts = QAction("Stealth Mode Options...", self)
+        act_stealth_opts.triggered.connect(self.open_stealth_options_dialog)
+        opt_menu.addAction(act_stealth_opts)
+
     def _build_toolbar(self) -> None:
         tb = QToolBar("Main Toolbar", self)
         tb.setMovable(False)
@@ -157,6 +168,15 @@ class MainWindow(QMainWindow):
         self.chk_no_css.setToolTip("Output pure HTML tags & legacy attributes with zero CSS")
         self.chk_no_css.toggled.connect(self._on_no_css_chk_toggled)
         tb.addWidget(self.chk_no_css)
+
+        self.chk_stealth_kntt = QCheckBox("Stealth Mode", self)
+        self.chk_stealth_kntt.setToolTip("Format HTML without triggering some very specific organic AI detectors")
+        self.chk_stealth_kntt.toggled.connect(self._on_stealth_chk_toggled)
+        tb.addWidget(self.chk_stealth_kntt)
+
+        btn_stealth_opts = QAction("Stealth Options...", self)
+        btn_stealth_opts.triggered.connect(self.open_stealth_options_dialog)
+        tb.addAction(btn_stealth_opts)
 
         tb.addSeparator()
         tb.addWidget(QLabel(" Images: ", self))
@@ -250,8 +270,9 @@ class MainWindow(QMainWindow):
         if self._current_docx is None:
             return
         force_no_css = self.chk_no_css.isChecked()
+        stealth_kntt = self.chk_stealth_kntt.isChecked()
         img_mode = self.cmb_image_mode.currentData() or "base64"
-        opts = ConversionOptions(force_no_css=force_no_css, image_mode=img_mode)
+        opts = ConversionOptions(force_no_css=force_no_css, stealth_kntt=stealth_kntt, stealth_options=self._stealth_options, image_mode=img_mode)
 
         try:
             result = convert_docx_to_html(self._current_docx, opts)
@@ -278,7 +299,7 @@ class MainWindow(QMainWindow):
         self._set_editor_and_preview(result.html, base_dir=base_dir)
 
         stats = result.stats
-        mode_label = "No-CSS (Pure HTML)" if force_no_css else "High-Fidelity CSS"
+        mode_label = ("Stealth KNTT12 + No-CSS" if force_no_css else "Stealth KNTT12") if stealth_kntt else ("No-CSS (Pure HTML)" if force_no_css else "High-Fidelity CSS")
         warn_str = f" | Warnings: {len(result.warnings)}" if result.warnings else ""
         self.status_bar.showMessage(
             f"{self._current_docx.name} | {mode_label} | Images: {img_mode} ({stats.get('images', 0)}) | "
@@ -352,6 +373,27 @@ class MainWindow(QMainWindow):
         self.chk_no_css.setChecked(checked)
         self.chk_no_css.blockSignals(False)
         self.reconvert_current()
+
+    def _on_stealth_chk_toggled(self, checked: bool) -> None:
+        self.act_stealth_kntt.blockSignals(True)
+        self.act_stealth_kntt.setChecked(checked)
+        self.act_stealth_kntt.blockSignals(False)
+        self.reconvert_current()
+
+    def _on_stealth_menu_toggled(self, checked: bool) -> None:
+        self.chk_stealth_kntt.blockSignals(True)
+        self.chk_stealth_kntt.setChecked(checked)
+        self.chk_stealth_kntt.blockSignals(False)
+        self.reconvert_current()
+
+    def open_stealth_options_dialog(self) -> None:
+        dlg = StealthOptionsDialog(self._stealth_options, self)
+        if dlg.exec():
+            self._stealth_options = dlg.get_options()
+            if not self.chk_stealth_kntt.isChecked():
+                self.chk_stealth_kntt.setChecked(True)
+            else:
+                self.reconvert_current()
 
     def copy_html(self) -> None:
         QApplication.clipboard().setText(self.html_editor.toPlainText())

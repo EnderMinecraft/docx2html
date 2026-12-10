@@ -10,10 +10,6 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 
-_BRIDGE_MARKER_START = "<!-- DOC2HTML_BRIDGE_START -->"
-_BRIDGE_MARKER_END = "<!-- DOC2HTML_BRIDGE_END -->"
-
-
 class _PreviewBridge(QObject):
     html_changed = Signal(str)
 
@@ -78,9 +74,8 @@ class HtmlPreviewPane(QWidget):
     def _inject_bridge(self, raw_html: str) -> str:
         editable_flag = "true" if self._wysiwyg_enabled else "false"
         nocss_flag = "true" if self._force_no_css else "false"
-        bridge_script = f"""{_BRIDGE_MARKER_START}
-<script src="qrc:///qtwebchannel/qwebchannel.js"></script>
-<script>
+        bridge_script = f"""<script data-doc2html-bridge="1" src="qrc:///qtwebchannel/qwebchannel.js"></script>
+<script data-doc2html-bridge="1">
 (function() {{
   let bridge = null;
   let timer = null;
@@ -88,6 +83,7 @@ class HtmlPreviewPane(QWidget):
   let noCss = {nocss_flag};
 
   function stripBridgeAndClean(docClone) {{
+    docClone.querySelectorAll('[data-doc2html-bridge]').forEach(el => el.remove());
     const body = docClone.querySelector('body');
     if (body) {{
       body.removeAttribute('contenteditable');
@@ -95,9 +91,7 @@ class HtmlPreviewPane(QWidget):
     if (noCss) {{
       docClone.querySelectorAll('[style]').forEach(el => el.removeAttribute('style'));
     }}
-    let htmlStr = '<!DOCTYPE html>\\n' + docClone.outerHTML;
-    htmlStr = htmlStr.replace(/<!-- DOC2HTML_BRIDGE_START -->[\\s\\S]*?<!-- DOC2HTML_BRIDGE_END -->/g, '');
-    return htmlStr.trim() + '\\n';
+    return '<!DOCTYPE html>\\n' + docClone.outerHTML.trim() + '\\n';
   }}
 
   window.__emitCleanHtml = function() {{
@@ -136,17 +130,23 @@ class HtmlPreviewPane(QWidget):
     init();
   }}
 }})();
-</script>
-{_BRIDGE_MARKER_END}"""
+</script>"""
 
         if "</body>" in raw_html.lower():
-            return re.sub(r"</body>", lambda m: bridge_script + "\n" + m.group(0), raw_html, count=1, flags=re.IGNORECASE)
+            return re.sub(
+                r"</body>",
+                lambda m: bridge_script + "\n" + m.group(0),
+                raw_html,
+                count=1,
+                flags=re.IGNORECASE,
+            )
         return raw_html + "\n" + bridge_script
 
     def _handle_bridge_html(self, html_text: str) -> None:
         cleaned = re.sub(
-            rf"{re.escape(_BRIDGE_MARKER_START)}[\s\S]*?{re.escape(_BRIDGE_MARKER_END)}",
+            r'<script\b[^>]*\bdata-doc2html-bridge="1"[^>]*>[\s\S]*?</script>',
             "",
             html_text,
+            flags=re.IGNORECASE,
         ).strip() + "\n"
         self.htmlEdited.emit(cleaned)

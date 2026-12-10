@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import html
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
-from .css_renderer import TableData
+from .css_renderer import TableData, _indent_block
 from .style_resolver import PageGeometry, ParagraphStyle, RunStyle
 
 
@@ -42,28 +42,44 @@ class NoCssRenderer:
         footer_html: str,
         footnotes_html: str,
         endnotes_html: str,
+        doc_font_family: Optional[str] = None,
+        doc_font_size_pt: Optional[float] = None,
+        doc_color: Optional[str] = None,
     ) -> str:
         parts: List[str] = []
         if header_html:
-            parts.append(f"<header>\n{header_html}\n<hr>\n</header>")
-        parts.append(f"<main>\n{body_html}\n</main>")
+            parts.append(f"<header>\n{_indent_block(header_html, 2)}\n  <hr>\n</header>")
+        parts.append(f"<main>\n{_indent_block(body_html, 2)}\n</main>")
         if footnotes_html:
-            parts.append(f"<section>\n<hr>\n{footnotes_html}\n</section>")
+            parts.append(f"<section>\n  <hr>\n{_indent_block(footnotes_html, 2)}\n</section>")
         if endnotes_html:
-            parts.append(f"<section>\n<hr>\n{endnotes_html}\n</section>")
+            parts.append(f"<section>\n  <hr>\n{_indent_block(endnotes_html, 2)}\n</section>")
         if footer_html:
-            parts.append(f"<footer>\n<hr>\n{footer_html}\n</footer>")
+            parts.append(f"<footer>\n  <hr>\n{_indent_block(footer_html, 2)}\n</footer>")
 
         inner = "\n".join(parts)
+
+        # Scope dominant document font once at the document level if set
+        doc_font_attrs: List[str] = []
+        if doc_font_family:
+            doc_font_attrs.append(f'face="{html.escape(doc_font_family, quote=True)}"')
+        if doc_color and doc_color.upper() != "#000000":
+            doc_font_attrs.append(f'color="{html.escape(doc_color, quote=True)}"')
+
+        if doc_font_attrs:
+            wrapped_body = f"  <font {' '.join(doc_font_attrs)}>\n{_indent_block(inner, 4)}\n  </font>"
+        else:
+            wrapped_body = _indent_block(inner, 2)
+
         return (
             "<!DOCTYPE html>\n"
             '<html lang="en">\n'
             "<head>\n"
-            '<meta charset="utf-8">\n'
-            f"<title>{html.escape(title)}</title>\n"
+            '  <meta charset="utf-8">\n'
+            f"  <title>{html.escape(title)}</title>\n"
             "</head>\n"
             "<body>\n"
-            f"{inner}\n"
+            f"{wrapped_body}\n"
             "</body>\n"
             "</html>\n"
         )
@@ -123,7 +139,7 @@ class NoCssRenderer:
         return "</ol>" if ordered else "</ul>"
 
     def render_list_item(self, p_style: ParagraphStyle, inner_html: str) -> str:
-        return f"<li>{inner_html}</li>"
+        return f"  <li>{inner_html}</li>"
 
     def render_run(self, text_html: str, r_style: RunStyle, default_run: RunStyle) -> str:
         if not text_html:
@@ -164,8 +180,9 @@ class NoCssRenderer:
             out = f"<sub>{out}</sub>"
         return out
 
-    def render_hyperlink(self, href: str, inner_html: str) -> str:
-        return f'<a href="{html.escape(href, quote=True)}">{inner_html}</a>'
+    def render_hyperlink(self, href: str, inner_html: str, title: Optional[str] = None) -> str:
+        cap = f"<caption>{html.escape(title)}</caption>" if title else ""
+        return f'<a href="{html.escape(href, quote=True)}">{inner_html}{cap}</a>'
 
     def render_image(
         self,
@@ -190,8 +207,37 @@ class NoCssRenderer:
             return f"<center>{img_tag}</center>"
         return img_tag
 
+    def render_checkbox(self, checked: bool) -> str:
+        return '<input type="checkbox" checked>' if checked else '<input type="checkbox">'
+
+    def render_text_input(self, value: str, placeholder: str = "") -> str:
+        attrs = ['type="text"']
+        if value:
+            attrs.append(f'value="{html.escape(value, quote=True)}"')
+        if placeholder:
+            attrs.append(f'placeholder="{html.escape(placeholder, quote=True)}"')
+        return f"<input {' '.join(attrs)}>"
+
+    def render_select(self, options: List[Tuple[str, str, bool]]) -> str:
+        opts_html: List[str] = []
+        for val, disp, sel in options:
+            sel_attr = " selected" if sel else ""
+            if val != disp:
+                opts_html.append(f'<option value="{html.escape(val, quote=True)}"{sel_attr}>{html.escape(disp)}</option>')
+            else:
+                opts_html.append(f"<option{sel_attr}>{html.escape(disp)}</option>")
+        return f"<select>{''.join(opts_html)}</select>"
+
     def render_textbox(self, inner_blocks_html: str) -> str:
-        return f'<table border="1" cellpadding="8" cellspacing="0" width="100%"><tr><td>{inner_blocks_html}</td></tr></table>'
+        return (
+            '<table border="1" cellpadding="8" cellspacing="0" width="100%">\n'
+            "  <tr>\n"
+            "    <td>\n"
+            f"{_indent_block(inner_blocks_html, 6)}\n"
+            "    </td>\n"
+            "  </tr>\n"
+            "</table>"
+        )
 
     def render_table(self, table: TableData) -> str:
         t_attrs = ['border="1"', 'cellspacing="0"', 'cellpadding="6"']
@@ -201,7 +247,7 @@ class NoCssRenderer:
             t_attrs.append(f'align="{table.alignment}"')
 
         rows_html: List[str] = []
-        for row in table.rows:
+        for r_idx, row in enumerate(table.rows):
             cells_html: List[str] = []
             for cell in row.cells:
                 tag = "th" if cell.is_header else "td"
@@ -210,11 +256,20 @@ class NoCssRenderer:
                     c_attrs.append(f'colspan="{cell.colspan}"')
                 if cell.rowspan > 1:
                     c_attrs.append(f'rowspan="{cell.rowspan}"')
+                if r_idx == 0 and cell.width_pct is not None:
+                    c_attrs.append(f'width="{round(cell.width_pct)}%"')
                 if cell.background:
                     c_attrs.append(f'bgcolor="{html.escape(cell.background, quote=True)}"')
                 if cell.valign in ("top", "middle", "bottom"):
                     c_attrs.append(f'valign="{cell.valign}"')
                 attr_str = (" " + " ".join(c_attrs)) if c_attrs else ""
-                cells_html.append(f"<{tag}{attr_str}>{cell.blocks_html}</{tag}>")
-            rows_html.append(f"<tr>{''.join(cells_html)}</tr>")
-        return f"<table {' '.join(t_attrs)}>{''.join(rows_html)}</table>"
+                if "\n" in cell.blocks_html:
+                    cells_html.append(
+                        f"    <{tag}{attr_str}>\n"
+                        f"{_indent_block(cell.blocks_html, 6)}\n"
+                        f"    </{tag}>"
+                    )
+                else:
+                    cells_html.append(f"    <{tag}{attr_str}>{cell.blocks_html}</{tag}>")
+            rows_html.append("  <tr>\n" + "\n".join(cells_html) + "\n  </tr>")
+        return f"<table {' '.join(t_attrs)}>\n" + "\n".join(rows_html) + "\n</table>"
